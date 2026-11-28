@@ -12,11 +12,19 @@ local Utils = require("commitpad.utils")
 ---@field partial? boolean
 ---@field show_hover boolean
 
+---@class CommitPadStatusSnapshot
+---@field staged_list table[]
+---@field unstaged_list table[]
+---@field totals table|nil
+---@field branch_name string
+
 ---@class CommitPadStatusPane
 ---@field popup NuiPopup|nil
 ---@field line_meta table<integer, CommitPadStatusLineMeta>
 ---@field hover_buf integer|nil
 ---@field hover_win integer|nil
+---@field refresh_seq integer
+---@field last_snapshot CommitPadStatusSnapshot|nil
 local StatusPane = {}
 StatusPane.__index = StatusPane
 
@@ -30,6 +38,8 @@ function M.new(popup)
 		line_meta = {},
 		hover_buf = nil,
 		hover_win = nil,
+		refresh_seq = 0,
+		last_snapshot = nil,
 	}, StatusPane)
 end
 
@@ -116,6 +126,250 @@ function StatusPane:render_hover()
 	pcall(vim.api.nvim_set_option_value, "foldcolumn", "0", { win = self.hover_win })
 end
 
+---Format and render a cached status snapshot into the status buffer.
+---@param snapshot CommitPadStatusSnapshot
+---@param total_width integer
+---@param focus_path? string
+---@param focus_section? "staged"|"unstaged"
+---@param focus_row? integer
+---@param focus_index? integer
+function StatusPane:render_snapshot(snapshot, total_width, focus_path, focus_section, focus_row, focus_index)
+	if not self.popup then
+		return
+	end
+
+	local s_buf = self.popup.bufnr
+	local s_win = self.popup.winid
+	if not vim.api.nvim_buf_is_valid(s_buf) then
+		return
+	end
+
+	local staged_list = snapshot.staged_list
+	local unstaged_list = snapshot.unstaged_list
+	local totals = snapshot.totals
+	local branch_name = snapshot.branch_name
+
+	self:clear_hover()
+	local formatted_lines = {}
+	local by_name = {}
+	self.line_meta = {}
+	local show_diff_counts = Config.options.hints.diff_counts ~= false
+	local staged_totals = (totals and totals.staged) or { added = 0, deleted = 0 }
+	local unstaged_totals = (totals and totals.unstaged) or { added = 0, deleted = 0 }
+
+	local function map_files(list)
+		for _, f in ipairs(list) do
+			local name = vim.fn.fnamemodify(f.path, ":t")
+			by_name[name] = by_name[name] or {}
+			table.insert(by_name[name], f)
+		end
+	end
+	map_files(staged_list)
+	map_files(unstaged_list)
+
+	local status_box_width = math.floor(total_width * 0.3)
+	if s_win and vim.api.nvim_win_is_valid(s_win) then
+		status_box_width = vim.api.nvim_win_get_width(s_win)
+	end
+	-- Effective text width: box width - 2 (borders).
+	local content_width = math.max(5, status_box_width - 2)
+	-- Effective text width: content width - 3 (status "M ").
+	local max_len = math.max(5, content_width - 3)
+	local branch_max_len = content_width
+
+	---@param section_name string
+	---@param count integer
+	---@param section_totals GitLineTotals
+	---@return string
+	local function format_section_header(section_name, count, section_totals)
+		local label = string.format("%s (%d)", section_name, count)
+		if not show_diff_counts then
+			if vim.fn.strchars(label) > content_width then
+				return vim.fn.strcharpart(label, 0, math.max(1, content_width - 1)) .. "…"
+			end
+			return label
+		end
+
+		local summary = string.format("+%d -%d", section_totals.added, section_totals.deleted)
+		local summary_len = vim.fn.strchars(summary)
+		local max_label_len = math.max(1, content_width - summary_len - 1)
+		if vim.fn.strchars(label) > max_label_len then
+			label = vim.fn.strcharpart(label, 0, math.max(1, max_label_len - 1)) .. "…"
+		end
+
+		local spaces = math.max(1, content_width - vim.fn.strchars(label) - summary_len)
+		return label .. string.rep(" ", spaces) .. summary
+	end
+
+	local branch_text = branch_name
+	local branch_over_limit = vim.fn.strchars(branch_text) > branch_max_len
+	if branch_over_limit then
+		branch_text = vim.fn.strcharpart(branch_text, 0, math.max(1, branch_max_len - 1)) .. "…"
+	end
+
+	local branch_display_line = branch_text
+	local branch_full_line = branch_name
+	table.insert(formatted_lines, branch_display_line)
+	self.line_meta[#formatted_lines] = {
+		full_line = branch_full_line,
+		show_hover = branch_display_line ~= branch_full_line or branch_over_limit,
+	}
+
+	local has_changes = (#staged_list > 0) or (#unstaged_list > 0)
+	if has_changes then
+		table.insert(formatted_lines, "")
+	end
+
+	local function format_and_append(list, section)
+		for _, f in ipairs(list) do
+			local name = vim.fn.fnamemodify(f.path, ":t")
+			local path_text = name
+			local over_limit_before_trunc = false
+
+			-- If collision exists, show full path (simplest "smart fold")
+			if #by_name[name] > 1 then
+				path_text = f.path
+			end
+
+			-- Truncate path if too long
+			over_limit_before_trunc = vim.fn.strchars(path_text) > max_len
+			if over_limit_before_trunc then
+				local parts = vim.split(path_text, "/")
+				if #parts > 1 then
+					local built = parts[#parts]
+					for i = #parts - 1, 1, -1 do
+						local candidate = parts[i] .. "/" .. built
+						if vim.fn.strchars("…/" .. candidate) <= max_len then
+							built = candidate
+						else
+							break
+						end
+					end
+					path_text = "…/" .. built
+				end
+			end
+
+			local mark = f.status
+			if f.partial then
+				mark = mark .. "*"
+			end
+
+			local display_line = string.format("%-2s %s", mark, path_text)
+			local full_line = string.format("%-2s %s", mark, f.path)
+			table.insert(formatted_lines, display_line)
+			self.line_meta[#formatted_lines] = {
+				full_line = full_line,
+				full_path = f.path,
+				hover_col = 3,
+				hover_text = f.path,
+				section = section,
+				partial = f.partial,
+				show_hover = (display_line ~= full_line) or over_limit_before_trunc,
+			}
+		end
+	end
+
+	if #staged_list > 0 then
+		table.insert(formatted_lines, format_section_header("Staged", #staged_list, staged_totals))
+		format_and_append(staged_list, "staged")
+	end
+
+	if #unstaged_list > 0 then
+		if #staged_list > 0 then
+			table.insert(formatted_lines, "")
+		end
+		table.insert(formatted_lines, format_section_header("Unstaged", #unstaged_list, unstaged_totals))
+		format_and_append(unstaged_list, "unstaged")
+	end
+
+	if not has_changes then
+		table.insert(formatted_lines, "")
+		table.insert(formatted_lines, "No changes.")
+	end
+
+	vim.bo[s_buf].modifiable = true
+	vim.api.nvim_buf_set_lines(s_buf, 0, -1, false, formatted_lines)
+	vim.bo[s_buf].modifiable = false
+	if s_win and vim.api.nvim_win_is_valid(s_win) then
+		local target_row = nil
+		if focus_section and focus_index then
+			local section_count = 0
+			local last_section_row = nil
+			for row = 1, #formatted_lines do
+				local meta = self.line_meta[row]
+				if meta and meta.full_path and meta.section == focus_section then
+					section_count = section_count + 1
+					last_section_row = row
+					if section_count == focus_index then
+						target_row = row
+						break
+					end
+				end
+			end
+
+			if not target_row then
+				target_row = last_section_row
+			end
+		end
+
+		if not target_row and focus_row then
+			local clamped_row = math.max(1, math.min(#formatted_lines, focus_row))
+			local function actionable_row(row)
+				local meta = self.line_meta[row]
+				if meta and meta.full_path then
+					return row
+				end
+				return nil
+			end
+
+			target_row = actionable_row(clamped_row)
+			if not target_row then
+				for distance = 1, #formatted_lines do
+					local down = actionable_row(clamped_row + distance)
+					if down then
+						target_row = down
+						break
+					end
+
+					local up = actionable_row(clamped_row - distance)
+					if up then
+						target_row = up
+						break
+					end
+				end
+			end
+		end
+
+		if not target_row and focus_path then
+			for row = 1, #formatted_lines do
+				local meta = self.line_meta[row]
+				if meta.full_path == focus_path then
+					if focus_section == nil or meta.section == focus_section then
+						target_row = row
+						break
+					end
+					target_row = target_row or row
+				end
+			end
+		end
+
+		if target_row then
+			pcall(vim.api.nvim_win_set_cursor, s_win, { target_row, 0 })
+		end
+	end
+	self:render_hover()
+end
+
+---Re-format cached status rows for a resized popup without re-running git commands.
+---@param total_width integer
+function StatusPane:rerender(total_width)
+	if not self.popup or not self.last_snapshot then
+		return
+	end
+
+	self:render_snapshot(self.last_snapshot, total_width)
+end
+
 ---Refresh status contents and cached full-row metadata asynchronously.
 ---@param git CommitPadGit
 ---@param root string
@@ -130,64 +384,14 @@ function StatusPane:refresh_async(git, root, total_width, focus_path, focus_sect
 	end
 
 	local s_buf = self.popup.bufnr
-	local s_win = self.popup.winid
+	self.refresh_seq = self.refresh_seq + 1
+	local seq = self.refresh_seq
+
 	git.get_status_files_async(
 		root,
 		vim.schedule_wrap(function(staged_list, unstaged_list, totals)
-			if not vim.api.nvim_buf_is_valid(s_buf) then
+			if seq ~= self.refresh_seq or not vim.api.nvim_buf_is_valid(s_buf) then
 				return
-			end
-
-			self:clear_hover()
-			local formatted_lines = {}
-			local by_name = {}
-			self.line_meta = {}
-			local show_diff_counts = Config.options.hints.diff_counts ~= false
-			local staged_totals = (totals and totals.staged) or { added = 0, deleted = 0 }
-			local unstaged_totals = (totals and totals.unstaged) or { added = 0, deleted = 0 }
-
-			local function map_files(list)
-				for _, f in ipairs(list) do
-					local name = vim.fn.fnamemodify(f.path, ":t")
-					by_name[name] = by_name[name] or {}
-					table.insert(by_name[name], f)
-				end
-			end
-			map_files(staged_list)
-			map_files(unstaged_list)
-
-			local status_box_width = math.floor(total_width * 0.3)
-			if s_win and vim.api.nvim_win_is_valid(s_win) then
-				status_box_width = vim.api.nvim_win_get_width(s_win)
-			end
-			-- Effective text width: box width - 2 (borders).
-			local content_width = math.max(5, status_box_width - 2)
-			-- Effective text width: content width - 3 (status "M ").
-			local max_len = math.max(5, content_width - 3)
-			local branch_max_len = content_width
-
-			---@param section_name string
-			---@param count integer
-			---@param section_totals GitLineTotals
-			---@return string
-			local function format_section_header(section_name, count, section_totals)
-				local label = string.format("%s (%d)", section_name, count)
-				if not show_diff_counts then
-					if vim.fn.strchars(label) > content_width then
-						return vim.fn.strcharpart(label, 0, math.max(1, content_width - 1)) .. "…"
-					end
-					return label
-				end
-
-				local summary = string.format("+%d -%d", section_totals.added, section_totals.deleted)
-				local summary_len = vim.fn.strchars(summary)
-				local max_label_len = math.max(1, content_width - summary_len - 1)
-				if vim.fn.strchars(label) > max_label_len then
-					label = vim.fn.strcharpart(label, 0, math.max(1, max_label_len - 1)) .. "…"
-				end
-
-				local spaces = math.max(1, content_width - vim.fn.strchars(label) - summary_len)
-				return label .. string.rep(" ", spaces) .. summary
 			end
 
 			local branch_name = git.current_branch(root)
@@ -200,163 +404,13 @@ function StatusPane:refresh_async(git, root, total_width, focus_path, focus_sect
 				end
 			end
 
-			local branch_text = branch_name
-			local branch_over_limit = vim.fn.strchars(branch_text) > branch_max_len
-			if branch_over_limit then
-				branch_text = vim.fn.strcharpart(branch_text, 0, math.max(1, branch_max_len - 1)) .. "…"
-			end
-
-			local branch_display_line = branch_text
-			local branch_full_line = branch_name
-			table.insert(formatted_lines, branch_display_line)
-			self.line_meta[#formatted_lines] = {
-				full_line = branch_full_line,
-				show_hover = branch_display_line ~= branch_full_line or branch_over_limit,
+			self.last_snapshot = {
+				staged_list = staged_list,
+				unstaged_list = unstaged_list,
+				totals = totals,
+				branch_name = branch_name,
 			}
-
-			local has_changes = (#staged_list > 0) or (#unstaged_list > 0)
-			if has_changes then
-				table.insert(formatted_lines, "")
-			end
-
-			local function format_and_append(list, section)
-				for _, f in ipairs(list) do
-					local name = vim.fn.fnamemodify(f.path, ":t")
-					local path_text = name
-					local over_limit_before_trunc = false
-
-					-- If collision exists, show full path (simplest "smart fold")
-					if #by_name[name] > 1 then
-						path_text = f.path
-					end
-
-					-- Truncate path if too long
-					over_limit_before_trunc = vim.fn.strchars(path_text) > max_len
-					if over_limit_before_trunc then
-						local parts = vim.split(path_text, "/")
-						if #parts > 1 then
-							local built = parts[#parts]
-							for i = #parts - 1, 1, -1 do
-								local candidate = parts[i] .. "/" .. built
-								if vim.fn.strchars("…/" .. candidate) <= max_len then
-									built = candidate
-								else
-									break
-								end
-							end
-							path_text = "…/" .. built
-						end
-					end
-
-					local mark = f.status
-					if f.partial then
-						mark = mark .. "*"
-					end
-
-					local display_line = string.format("%-2s %s", mark, path_text)
-					local full_line = string.format("%-2s %s", mark, f.path)
-					table.insert(formatted_lines, display_line)
-					self.line_meta[#formatted_lines] = {
-						full_line = full_line,
-						full_path = f.path,
-						hover_col = 3,
-						hover_text = f.path,
-						section = section,
-						partial = f.partial,
-						show_hover = (display_line ~= full_line) or over_limit_before_trunc,
-					}
-				end
-			end
-
-			if #staged_list > 0 then
-				table.insert(formatted_lines, format_section_header("Staged", #staged_list, staged_totals))
-				format_and_append(staged_list, "staged")
-			end
-
-			if #unstaged_list > 0 then
-				if #staged_list > 0 then
-					table.insert(formatted_lines, "")
-				end
-				table.insert(formatted_lines, format_section_header("Unstaged", #unstaged_list, unstaged_totals))
-				format_and_append(unstaged_list, "unstaged")
-			end
-
-			if not has_changes then
-				table.insert(formatted_lines, "")
-				table.insert(formatted_lines, "No changes.")
-			end
-
-			vim.bo[s_buf].modifiable = true
-			vim.api.nvim_buf_set_lines(s_buf, 0, -1, false, formatted_lines)
-			vim.bo[s_buf].modifiable = false
-			if s_win and vim.api.nvim_win_is_valid(s_win) then
-				local target_row = nil
-				if focus_section and focus_index then
-					local section_count = 0
-					local last_section_row = nil
-					for row = 1, #formatted_lines do
-						local meta = self.line_meta[row]
-						if meta and meta.full_path and meta.section == focus_section then
-							section_count = section_count + 1
-							last_section_row = row
-							if section_count == focus_index then
-								target_row = row
-								break
-							end
-						end
-					end
-
-					if not target_row then
-						target_row = last_section_row
-					end
-				end
-
-				if not target_row and focus_row then
-					local clamped_row = math.max(1, math.min(#formatted_lines, focus_row))
-					local function actionable_row(row)
-						local meta = self.line_meta[row]
-						if meta and meta.full_path then
-							return row
-						end
-						return nil
-					end
-
-					target_row = actionable_row(clamped_row)
-					if not target_row then
-						for distance = 1, #formatted_lines do
-							local down = actionable_row(clamped_row + distance)
-							if down then
-								target_row = down
-								break
-							end
-
-							local up = actionable_row(clamped_row - distance)
-							if up then
-								target_row = up
-								break
-							end
-						end
-					end
-				end
-
-				if not target_row and focus_path then
-					for row = 1, #formatted_lines do
-						local meta = self.line_meta[row]
-						if meta.full_path == focus_path then
-							if focus_section == nil or meta.section == focus_section then
-								target_row = row
-								break
-							end
-							target_row = target_row or row
-						end
-					end
-				end
-
-				if target_row then
-					pcall(vim.api.nvim_win_set_cursor, s_win, { target_row, 0 })
-				end
-			end
-			self:render_hover()
+			self:render_snapshot(self.last_snapshot, total_width, focus_path, focus_section, focus_row, focus_index)
 		end)
 	)
 end
@@ -530,9 +584,9 @@ function StatusPane:apply_highlights()
 		-- Branch line (row 1): match fugitive's "Head:" label color.
 		vim.fn.matchaddpos(branch_hl, { { 1 } }, 15)
 		-- STRICT regex: ^Char then optional * then whitespace.
-		vim.fn.matchadd("String", [[\v^A\*?\s]]) -- Green (Added)
-		vim.fn.matchadd("Function", [[\v^M\*?\s]]) -- Blue (Modified)
-		vim.fn.matchadd("ErrorMsg", [[\v^D\*?\s]]) -- Red (Deleted)
+		vim.fn.matchadd("String", [[\v^A\*?\s]])    -- Green (Added)
+		vim.fn.matchadd("Function", [[\v^M\*?\s]])  -- Blue (Modified)
+		vim.fn.matchadd("ErrorMsg", [[\v^D\*?\s]])  -- Red (Deleted)
 		vim.fn.matchadd("WarningMsg", [[\v^R\*?\s]]) -- Orange (Renamed)
 		vim.fn.matchadd("WarningMsg", [[\v^\?\*?\s]]) -- Orange/Warn (Untracked)
 		-- Highlight star specifically with high priority

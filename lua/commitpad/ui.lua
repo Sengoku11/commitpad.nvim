@@ -34,9 +34,16 @@ local M = {}
 ---@type CommitPadInstance|nil
 M.instance = nil
 
+-- Responsive popup sizing constants (snacks-style clamping on narrow screens).
+-- 86 outer cols = 84 inner cols: fits a 72-char conventional title + " [72/72]" counter with breathing room.
+local MIN_INPUT_WIDTH = 86
+local MIN_STATUS_WIDTH = 24
+local SIDE_BY_SIDE_MIN_WIDTH = MIN_INPUT_WIDTH + MIN_STATUS_WIDTH
+local PREFERRED_SIDE_BY_SIDE_WIDTH = 116
+
 -- Conventional Commit Structure: <type>[optional scope][optional !]: <description>
 local cc_regex =
-	vim.regex([[^\(feat\|fix\|docs\|style\|refactor\|perf\|test\|build\|ci\|chore\|revert\)\%(([^)]\+)\)\?!\?: .]])
+		vim.regex([[^\(feat\|fix\|docs\|style\|refactor\|perf\|test\|build\|ci\|chore\|revert\)\%(([^)]\+)\)\?!\?: .]])
 
 --- Extract content from buffers.
 ---@param title_buf integer
@@ -176,10 +183,6 @@ function M.open(opts)
 		})
 	end
 
-	-- Calculate total dimensions early for percentage math
-	local total_width = math.max(60, math.floor(vim.o.columns * 0.70))
-	local total_height = math.max(14, math.floor(vim.o.lines * 0.65))
-
 	local status_popup = nil
 	if Config.options.stage_files then
 		local status_buf = vim.api.nvim_create_buf(false, true)
@@ -200,6 +203,49 @@ function M.open(opts)
 	end
 
 	local status = StatusPane.new(status_popup)
+
+	local origin_tab = vim.api.nvim_win_get_tabpage(prev_win)
+
+	local function compute_layout()
+		local editor_width = vim.o.columns
+		local editor_height = vim.o.lines
+
+		-- Wide screens use 70% width; narrow screens reduce side padding down to 2 cols/side
+		-- so the main input box keeps room for a full 72-char conventional title + counter.
+		local total_margin = math.min(4, math.floor(editor_width * 0.12))
+		local max_width = math.max(1, editor_width - total_margin)
+		local stacked = status_popup ~= nil and max_width < SIDE_BY_SIDE_MIN_WIDTH
+		local preferred_width = (status_popup ~= nil and not stacked) and PREFERRED_SIDE_BY_SIDE_WIDTH or MIN_INPUT_WIDTH
+		local target_width = math.max(preferred_width, math.floor(editor_width * 0.70 + 0.5))
+		local width = math.min(editor_width, math.max(3, math.min(max_width, target_width)))
+
+		local status_width = nil
+		if status_popup and not stacked then
+			status_width = math.max(MIN_STATUS_WIDTH, math.min(math.floor(width * 0.30), width - MIN_INPUT_WIDTH))
+		end
+
+		local top = (vim.o.showtabline == 2 or (vim.o.showtabline == 1 and #vim.api.nvim_list_tabpages() > 1)) and 1 or 0
+		local bottom = vim.o.cmdheight + (vim.o.laststatus >= 2 and 1 or 0)
+		local available_height = math.max(1, editor_height - top - bottom)
+		local height = math.min(available_height, math.max(14, math.floor(editor_height * 0.65)))
+
+		return {
+			editor_width = editor_width,
+			editor_height = editor_height,
+			stacked = stacked,
+			status_width = status_width,
+			geometry = {
+				relative = "editor",
+				position = "50%",
+				size = {
+					width = width,
+					height = height,
+				},
+			},
+		}
+	end
+
+	local layout_state = compute_layout()
 
 	-- Setup namespaces
 	local ns_id = vim.api.nvim_create_namespace("commitpad_counter")
@@ -235,7 +281,7 @@ function M.open(opts)
 
 		local hl = "Comment" -- Default
 		if count > limit_hard then
-			hl = "ErrorMsg" -- Red
+			hl = "ErrorMsg"  -- Red
 		elseif count > limit_soft then
 			hl = "WarningMsg" -- Yellow
 		end
@@ -288,33 +334,34 @@ function M.open(opts)
 		callback = update_title,
 	})
 
-	-- Construct layout boxes dynamically based on config
-	local layout_boxes = {
-		Layout.Box(title_popup, { size = 3 }),
-		Layout.Box(desc_popup, { grow = 1 }),
-	}
-	if Config.options.footer and footer_popup then
-		table.insert(layout_boxes, Layout.Box(footer_popup, { size = "20%" }))
-	end
+	-- Construct layout boxes dynamically based on config and available width
+	local function build_main_box(stacked, status_width)
+		local layout_boxes = {
+			Layout.Box(title_popup, { size = 3 }),
+			Layout.Box(desc_popup, { grow = 1 }),
+		}
+		if Config.options.footer and footer_popup then
+			table.insert(layout_boxes, Layout.Box(footer_popup, { size = "20%" }))
+		end
 
-	local main_box = nil
-	if status_popup then
-		main_box = Layout.Box({
+		if not status_popup then
+			return Layout.Box(layout_boxes, { dir = "col" })
+		end
+
+		if stacked then
+			return Layout.Box({
+				Layout.Box(layout_boxes, { dir = "col", grow = 1 }),
+				Layout.Box(status_popup, { size = "30%" }),
+			}, { dir = "col" })
+		end
+
+		return Layout.Box({
 			Layout.Box(layout_boxes, { dir = "col", grow = 1 }),
-			Layout.Box(status_popup, { size = "30%" }),
+			Layout.Box(status_popup, { size = status_width or "30%" }),
 		}, { dir = "row" })
-	else
-		main_box = Layout.Box(layout_boxes, { dir = "col" })
 	end
 
-	local layout = Layout({
-		relative = "editor",
-		position = "50%",
-		size = {
-			width = total_width,
-			height = total_height,
-		},
-	}, main_box)
+	local layout = Layout(layout_state.geometry, build_main_box(layout_state.stacked, layout_state.status_width))
 
 	-- Define a pure black highlight for the backdrop
 	vim.api.nvim_set_hl(0, "CommitPadBackdrop", { bg = "#000000", default = true })
@@ -329,14 +376,14 @@ function M.open(opts)
 		col = 0,
 		style = "minimal",
 		focusable = false,
-		zindex = 40, -- Lower than Nui (default 50)
+		zindex = 40,                                                       -- Lower than Nui (default 50)
 	})
 	vim.api.nvim_set_option_value("winblend", 40, { win = backdrop_win }) -- Darker backdrop (0=opaque, 100=trans)
 	vim.api.nvim_set_option_value("winhighlight", "Normal:CommitPadBackdrop", { win = backdrop_win })
 	vim.bo[backdrop_buf].buftype = "nofile"
 	vim.bo[backdrop_buf].filetype = "commitpad_backdrop"
 
-	M.instance = {
+	local instance = {
 		layout = layout,
 		title_popup = title_popup,
 		desc_popup = desc_popup,
@@ -346,6 +393,7 @@ function M.open(opts)
 		backdrop_buf = backdrop_buf,
 		augroup = nil, -- Will be set after mount
 	}
+	M.instance = instance
 
 	local function restore_prev_window()
 		if prev_win and vim.api.nvim_win_is_valid(prev_win) then
@@ -398,7 +446,7 @@ function M.open(opts)
 		end
 	end
 
-  -- stylua: ignore start
+	-- stylua: ignore start
 	local function focus_title() focus_popup(title_popup) end
 	local function focus_desc() focus_popup(desc_popup) end
 	local function focus_footer() focus_popup(footer_popup) end
@@ -543,7 +591,7 @@ function M.open(opts)
 
 	-- PERF: Defer status calculation to non-blocking callback to allow instant window mounting.
 	if Config.options.stage_files and status_popup then
-		status:refresh_async(Git, root, total_width)
+		status:refresh_async(Git, root, layout_state.geometry.size.width)
 	end
 
 	-- Auto-close on focus lost
@@ -553,14 +601,14 @@ function M.open(opts)
 		group = close_augroup,
 		callback = function()
 			vim.schedule(function()
-				if not M.instance then
+				if M.instance ~= instance then
 					return
 				end
 				local cur = vim.api.nvim_get_current_win()
 				local is_internal = (cur == M.instance.title_popup.winid)
-					or (cur == M.instance.desc_popup.winid)
-					or (M.instance.footer_popup and cur == M.instance.footer_popup.winid)
-					or (M.instance.status_popup and cur == M.instance.status_popup.winid)
+						or (cur == M.instance.desc_popup.winid)
+						or (M.instance.footer_popup and cur == M.instance.footer_popup.winid)
+						or (M.instance.status_popup and cur == M.instance.status_popup.winid)
 
 				if not is_internal then
 					-- Pass true to skip restoring the previous window, preventing the new popup from being buried
@@ -630,10 +678,58 @@ function M.open(opts)
 	end
 
 	render_control_hints()
+	local resize_pending = false
+	local editor_resized = false
 	vim.api.nvim_create_autocmd({ "VimResized", "WinResized" }, {
 		group = close_augroup,
-		callback = function()
-			vim.schedule(render_control_hints)
+		callback = function(event)
+			if event.event == "VimResized" then
+				editor_resized = true
+			else
+				local resized = vim.v.event.windows or {}
+				if not vim.tbl_contains(resized, title_popup.winid) then
+					return
+				end
+			end
+			if resize_pending then
+				return
+			end
+			resize_pending = true
+			vim.schedule(function()
+				local should_relayout = editor_resized
+				resize_pending, editor_resized = false, false
+				if M.instance ~= instance or vim.api.nvim_get_current_tabpage() ~= origin_tab then
+					return
+				end
+				if should_relayout and vim.api.nvim_win_is_valid(layout.winid) then
+					local next_state = compute_layout()
+					if not vim.deep_equal(layout_state, next_state) then
+						local box_changed = layout_state.stacked ~= next_state.stacked
+								or layout_state.status_width ~= next_state.status_width
+						local width_changed = layout_state.geometry.size.width ~= next_state.geometry.size.width
+						layout_state = next_state
+						if box_changed then
+							layout:update(layout_state.geometry, build_main_box(layout_state.stacked, layout_state.status_width))
+						else
+							layout:update(layout_state.geometry)
+						end
+						if status_popup then
+							if width_changed or box_changed then
+								status:rerender(layout_state.geometry.size.width)
+							else
+								status:render_hover()
+							end
+						end
+					end
+					if vim.api.nvim_win_is_valid(backdrop_win) then
+						local backdrop = vim.api.nvim_win_get_config(backdrop_win)
+						if backdrop.width ~= vim.o.columns or backdrop.height ~= vim.o.lines then
+							vim.api.nvim_win_set_config(backdrop_win, { width = vim.o.columns, height = vim.o.lines })
+						end
+					end
+				end
+				render_control_hints()
+			end)
 		end,
 	})
 
@@ -684,7 +780,8 @@ function M.open(opts)
 		map_primary_actions(buf, "n", "Close")
 		map(buf, "n", map_jump_to_input, jump_from_status, "Jump to Input")
 		map(buf, "n", "[[", jump_from_status, "Jump to Input")
-		map(buf, "n", map_stage_toggle, function() status:toggle_stage_under_cursor(Git, root, total_width) end, "Toggle Stage")
+		map(buf, "n", map_stage_toggle,
+			function() status:toggle_stage_under_cursor(Git, root, layout_state.geometry.size.width) end, "Toggle Stage")
 		map(buf, "n", "yy", function() status:yank_line() end, "Yank Full Status Line")
 	end
 
