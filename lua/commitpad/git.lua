@@ -4,8 +4,9 @@ local Utils = require("commitpad.utils")
 local M = {}
 
 ---@class GitStatusFile
----@field status string The status code (e.g. "M", "A", "?")
+---@field status string The status code (e.g. "M", "A", "?", "R", "U")
 ---@field path string The file path
+---@field orig_path? string Original path for renamed/copied files
 ---@field partial boolean Whether the file is partially staged
 
 ---@class GitLineTotals
@@ -83,7 +84,7 @@ function M.worktree_gitdir(root)
 	return out
 end
 
---- Parse git status output.
+--- Parse `git status --porcelain -z` output.
 ---@param out string
 ---@return GitStatusFile[] staged
 ---@return GitStatusFile[] unstaged
@@ -91,35 +92,57 @@ local function parse_status_output(out)
 	local staged = {}
 	local unstaged = {}
 
-	for _, line in ipairs(vim.split(out, "\n")) do
-		if #line > 3 then
-			local x = line:sub(1, 1)
-			local y = line:sub(2, 2)
-			local path = line:sub(4)
+	local entries = vim.split(out, "\0", { plain = true })
+	local i = 1
+	while i <= #entries do
+		local entry = entries[i]
+		if #entry > 3 then
+			local x = entry:sub(1, 1)
+			local y = entry:sub(2, 2)
+			local path = entry:sub(4)
+			local orig_path = nil
 
-			-- Handle rename output "R: from -> to"
-			local arrow = path:find(" -> ", 1, true)
-			if arrow then
-				path = path:sub(arrow + 4)
+			-- In porcelain v1 -z format, renames/copies emit `XY NEW\0OLD\0`.
+			if x == "R" or x == "C" or y == "R" or y == "C" then
+				orig_path = entries[i + 1]
+				if orig_path == "" then
+					orig_path = nil
+				end
+				i = i + 2
+			else
+				i = i + 1
 			end
-			-- Remove quotes if git output added them
-			path = path:gsub('^"', ""):gsub('"$', "")
 
-			-- Check if file is partially staged (exists in both index and worktree)
-			-- Exclude untracked (?) from this check
-			local is_partial = (x ~= " " and x ~= "?") and (y ~= " ")
+			local is_unmerged = (x == "U" or y == "U")
+				or (x == "A" and y == "A")
+				or (x == "D" and y == "D")
 
-			if x ~= " " and x ~= "?" then
-				table.insert(staged, { status = x, path = path, partial = is_partial })
-			end
-			-- y ~= " " covers modified worktree
-			-- x == "?" and y == "?" covers untracked
-			if y ~= " " or (x == "?" and y == "?") then
-				local s = (x == "?" and y == "?") and "?" or y
-				if s ~= " " then
-					table.insert(unstaged, { status = s, path = path, partial = is_partial })
+			if is_unmerged then
+				table.insert(unstaged, { status = "U", path = path, partial = false })
+			else
+				-- Check if file is partially staged (exists in both index and worktree)
+				-- Exclude untracked (?) from this check
+				local is_partial = (x ~= " " and x ~= "?") and (y ~= " ")
+
+				if x ~= " " and x ~= "?" then
+					table.insert(staged, {
+						status = x,
+						path = path,
+						orig_path = x == "R" and orig_path or nil,
+						partial = is_partial,
+					})
+				end
+				-- y ~= " " covers modified worktree
+				-- x == "?" and y == "?" covers untracked
+				if y ~= " " or (x == "?" and y == "?") then
+					local s = (x == "?" and y == "?") and "?" or y
+					if s ~= " " then
+						table.insert(unstaged, { status = s, path = path, partial = is_partial })
+					end
 				end
 			end
+		else
+			i = i + 1
 		end
 	end
 	return staged, unstaged
@@ -180,7 +203,7 @@ end
 ---@param callback fun(staged: GitStatusFile[], unstaged: GitStatusFile[], totals: GitStatusTotals)
 function M.get_status_files_async(root, callback)
 	-- PERF: Async execution prevents blocking the main thread during heavy git status scans.
-	vim.system({ "git", "status", "--porcelain", "-u" }, { text = true, cwd = root }, function(obj)
+	vim.system({ "git", "status", "--porcelain", "-z", "-u" }, { text = false, cwd = root }, function(obj)
 		if obj.code ~= 0 then
 			callback({}, {}, empty_status_totals())
 			return
@@ -200,19 +223,29 @@ function M.stage_file_async(root, path, callback)
 	vim.system({ "git", "add", "--", path }, { text = true, cwd = root }, callback)
 end
 
---- Unstage a file asynchronously.
+--- Unstage one or more file paths asynchronously.
 --- Uses `git restore --staged` and falls back to `git reset HEAD --` for older Git.
 ---@param root string
----@param path string
+---@param path string|string[]
 ---@param callback fun(result: table)
 function M.unstage_file_async(root, path, callback)
-	vim.system({ "git", "restore", "--staged", "--", path }, { text = true, cwd = root }, function(obj)
+	local paths = type(path) == "table" and path or { path }
+	local restore_args = { "git", "restore", "--staged", "--" }
+	local reset_args = { "git", "reset", "HEAD", "--" }
+	for _, p in ipairs(paths) do
+		if p and p ~= "" then
+			table.insert(restore_args, p)
+			table.insert(reset_args, p)
+		end
+	end
+
+	vim.system(restore_args, { text = true, cwd = root }, function(obj)
 		if obj.code == 0 then
 			callback(obj)
 			return
 		end
 
-		vim.system({ "git", "reset", "HEAD", "--", path }, { text = true, cwd = root }, callback)
+		vim.system(reset_args, { text = true, cwd = root }, callback)
 	end)
 end
 
@@ -276,6 +309,37 @@ function M.current_branch(root)
 	end
 
 	return branch
+end
+
+--- Resolve display label for current branch or detached HEAD asynchronously.
+---@param root string
+---@param callback fun(label: string)
+function M.get_branch_label_async(root, callback)
+	local opts = { text = true, cwd = root }
+	vim.system({ "git", "branch", "--show-current" }, opts, function(branch_obj)
+		local branch = branch_obj.code == 0 and Utils.trim(branch_obj.stdout or "") or ""
+		if branch ~= "" and branch ~= "HEAD" then
+			callback(branch)
+			return
+		end
+
+		vim.system({ "git", "rev-parse", "--abbrev-ref", "HEAD" }, opts, function(abbrev_obj)
+			local abbrev = abbrev_obj.code == 0 and Utils.trim(abbrev_obj.stdout or "") or ""
+			if abbrev ~= "" and abbrev ~= "HEAD" then
+				callback(abbrev)
+				return
+			end
+
+			vim.system({ "git", "rev-parse", "--short", "HEAD" }, opts, function(head_obj)
+				local short_head = head_obj.code == 0 and Utils.trim(head_obj.stdout or "") or ""
+				if short_head ~= "" then
+					callback("detached@" .. short_head)
+				else
+					callback("(unknown)")
+				end
+			end)
+		end)
+	end)
 end
 
 --- Resolve commit hash + branch used for explicit HEAD push refspec.

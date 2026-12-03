@@ -13,22 +13,43 @@ function M.ensure_dir(path)
 	vim.fn.mkdir(path, "p")
 end
 
+--- Find an existing buffer matching an exact file path (avoids bufnr() globbing).
+---@param path string
+---@return integer bufnr or -1 if not found
+local function find_buf_by_path(path)
+	local target = vim.fs.normalize(path)
+	for _, b in ipairs(vim.api.nvim_list_bufs()) do
+		if vim.api.nvim_buf_is_valid(b) then
+			local name = vim.api.nvim_buf_get_name(b)
+			if name ~= "" and vim.fs.normalize(name) == target then
+				return b
+			end
+		end
+	end
+	return -1
+end
+
 --- Return distinct files for body, title, and footer for the current worktree.
 ---@param is_amend boolean
+---@param root_override? string
 ---@return string|nil body_path
 ---@return string|nil title_path
 ---@return string|nil footer_path
 ---@return string|nil root
-function M.draft_paths_for_worktree(is_amend)
-	local cwd = vim.uv.cwd()
-	local key = cwd .. "|" .. tostring(is_amend)
+function M.draft_paths_for_worktree(is_amend, root_override)
+	local base = root_override or vim.uv.cwd()
+	local key = base .. "|" .. tostring(is_amend)
 
 	if cache[key] then
 		local res = cache[key]
+		local dir = vim.fs.dirname(res[1])
+		if dir and not vim.uv.fs_stat(dir) then
+			M.ensure_dir(dir)
+		end
 		return res[1], res[2], res[3], res[4]
 	end
 
-	local root = Git.worktree_root()
+	local root = root_override or Git.worktree_root()
 	if not root then
 		return nil, nil, nil, nil
 	end
@@ -52,15 +73,16 @@ function M.draft_paths_for_worktree(is_amend)
 end
 
 --- Clear amend title/body drafts while preserving amend footer.
-function M.clear_amend_drafts()
-	local amend_body, amend_title = M.draft_paths_for_worktree(true)
+---@param root? string
+function M.clear_amend_drafts(root)
+	local amend_body, amend_title = M.draft_paths_for_worktree(true, root)
 
 	local function wipe(path)
 		if not path then
 			return
 		end
 
-		local b = vim.fn.bufnr(path)
+		local b = find_buf_by_path(path)
 		if b ~= -1 and vim.api.nvim_buf_is_valid(b) then
 			vim.api.nvim_buf_set_lines(b, 0, -1, false, {})
 			vim.api.nvim_buf_call(b, function()

@@ -79,6 +79,47 @@ local mapping_keys = {
 	"stage_toggle",
 }
 
+local hint_keys = {
+	"controls",
+	"titles",
+	"diff_counts",
+}
+
+-- Mappings that share the same buffer(s) and therefore cannot use the same lhs.
+local mapping_conflict_groups = {
+	{ "commit", "commit_and_push", "clear_or_reset", "jump_to_status" },
+	{ "commit", "commit_and_push", "clear_or_reset", "jump_to_input", "stage_toggle" },
+}
+
+---@param opts CommitPadOptions
+--- Validate hints overrides and coerce invalid values back to defaults.
+local function normalize_hints(opts)
+	if opts.hints == nil then
+		return
+	end
+
+	if type(opts.hints) ~= "table" then
+		vim.notify("commitpad.nvim: `hints` must be a table; using defaults.", vim.log.levels.ERROR)
+		opts.hints = vim.deepcopy(DEFAULT_OPTIONS.hints)
+		return
+	end
+
+	for _, key in ipairs(hint_keys) do
+		local value = opts.hints[key]
+		if value ~= nil and type(value) ~= "boolean" then
+			vim.notify(
+				string.format(
+					"commitpad.nvim: `hints.%s` must be a boolean; using default `%s`.",
+					key,
+					tostring(DEFAULT_OPTIONS.hints[key])
+				),
+				vim.log.levels.ERROR
+			)
+			opts.hints[key] = DEFAULT_OPTIONS.hints[key]
+		end
+	end
+end
+
 ---@return CommitPadMappingsOptions
 local function default_mappings_override()
 	return {
@@ -142,17 +183,22 @@ local function normalize_mapping_conflicts(mappings, override_mappings)
 			break
 		end
 
-		local seen_lhs = {}
 		local conflict_lhs, conflict_keys = nil, nil
-		for _, key in ipairs(mapping_keys) do
-			local lhs = mappings[key]
-			if seen_lhs[lhs] then
-				conflict_lhs = lhs
-				conflict_keys = seen_lhs[lhs]
-				table.insert(conflict_keys, key)
+		for _, group in ipairs(mapping_conflict_groups) do
+			local seen_lhs = {}
+			for _, key in ipairs(group) do
+				local lhs = mappings[key]
+				if seen_lhs[lhs] then
+					conflict_lhs = lhs
+					conflict_keys = seen_lhs[lhs]
+					table.insert(conflict_keys, key)
+					break
+				else
+					seen_lhs[lhs] = { key }
+				end
+			end
+			if conflict_lhs then
 				break
-			else
-				seen_lhs[lhs] = { key }
 			end
 		end
 		if not conflict_lhs or not conflict_keys then
@@ -204,9 +250,10 @@ end
 ---@param opts? CommitPadOptions
 function M.setup(opts)
 	local normalized_opts = vim.deepcopy(opts or {})
+	normalize_hints(normalized_opts)
 	normalize_mappings(normalized_opts)
 	---@type CommitPadResolvedOptions
-	local next_options = vim.tbl_deep_extend("force", M.options, normalized_opts)
+	local next_options = vim.tbl_deep_extend("force", vim.deepcopy(DEFAULT_OPTIONS), normalized_opts)
 	normalize_mapping_conflicts(next_options.mappings, normalized_opts.mappings)
 	M.options = next_options
 end
