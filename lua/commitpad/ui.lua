@@ -284,11 +284,27 @@ function M.open(opts)
     vim.bo[title_buf].textwidth = 0
 
     local desc_buf = Buf.load_file(body_path, "markdown")
+    local body_tw = Config.options.body_textwidth or 0
+    vim.bo[desc_buf].textwidth = body_tw
+    if body_tw > 0 then
+        -- Ensure auto-wrapping (`t`) is active and existing long lines aren't broken (`l`)
+        -- while keeping ftplugin formatoptions (e.g. markdown list continuation).
+        local fo = vim.bo[desc_buf].formatoptions
+        if not fo:find("t", 1, true) then
+            fo = fo .. "t"
+        end
+        if not fo:find("l", 1, true) then
+            fo = fo .. "l"
+        end
+        vim.bo[desc_buf].formatoptions = fo
+    end
 
     -- Footer buffer is only loaded if enabled
     local footer_buf = nil
     if Config.options.footer then
         footer_buf = Buf.load_file(footer_path, "markdown")
+        -- Trailers (e.g. Signed-off-by, URLs) should never auto-wrap across lines.
+        vim.bo[footer_buf].textwidth = 0
     end
 
     ---@return boolean loaded

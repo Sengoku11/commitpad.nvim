@@ -58,6 +58,7 @@ It facilitates a descriptive commit style (e.g. [Mitchell Hashimoto](https://x.c
 opts = {
   footer = false, -- A dedicated buffer that provides a "sticky" area for repetitive tags
   stage_files = false, -- Display staged files in UI (Git status pane)
+  body_textwidth = 72, -- Auto-wrap body text at N columns (0 or false to disable)
   hints = {
     controls = true, -- Display control hints in the popup border
     titles = true, -- Display annotations in popup titles

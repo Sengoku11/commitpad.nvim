@@ -10,6 +10,7 @@ commitpad-keymaps	commitpad.txt	/*commitpad-keymaps*
 commitpad-notes	commitpad.txt	/*commitpad-notes*
 commitpad-open	commitpad.txt	/*commitpad-open*
 commitpad-option-amend-command	commitpad.txt	/*commitpad-option-amend-command*
+commitpad-option-body-textwidth	commitpad.txt	/*commitpad-option-body-textwidth*
 commitpad-option-command	commitpad.txt	/*commitpad-option-command*
 commitpad-option-footer	commitpad.txt	/*commitpad-option-footer*
 commitpad-option-hints	commitpad.txt	/*commitpad-option-hints*

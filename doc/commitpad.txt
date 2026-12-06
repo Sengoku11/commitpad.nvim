@@ -45,6 +45,7 @@ Example with lazy.nvim:
       opts = {
         footer = false,
         stage_files = false,
+        body_textwidth = 72,
         hints = { controls = true, titles = true, diff_counts = true },
         mappings = {
           commit = "<leader><CR>",
@@ -97,6 +98,12 @@ All options are passed to `require("commitpad").setup({...})`.
     Section headers can include tracked line-change totals (`+added -deleted`)
     when `hints.diff_counts` is enabled.
 
+                                               *commitpad-option-body-textwidth*
+`body_textwidth` (integer|false, default: `72`)
+    Maximum line width for auto-wrapping text typed in the body buffer.
+    Set to `0` or `false` to disable hard-wrapping.
+    Does not affect the title or footer buffers.
+
                                                         *commitpad-option-hints*
 `hints.controls` (boolean, default: `true`)
     Show action hints in the title popup border.
@@ -148,6 +155,8 @@ All options are passed to `require("commitpad").setup({...})`.
 5. BEHAVIOR                                                 *commitpad-behavior*
 
 - Commit title is always a single line.
+- Commit body auto-wraps at `body_textwidth` columns (default `72`,
+  configurable; `0` or `false` disables). Title and footer are never wrapped.
 - Title shows a live length counter:
   - `<= 50`: neutral
   - `51-72`: warning

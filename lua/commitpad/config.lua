@@ -29,6 +29,7 @@ local DEFAULT_MAPPINGS = {
 ---@class CommitPadResolvedOptions
 ---@field footer boolean Show the footer buffer
 ---@field stage_files boolean Show staged files sidebar
+---@field body_textwidth integer Max line width for auto-wrapping body text (0 disables)
 ---@field hints CommitPadResolvedHintsOptions Hint display options
 ---@field mappings CommitPadResolvedMappingsOptions CommitPad-local mappings
 ---@field command? string Command name
@@ -38,6 +39,7 @@ local DEFAULT_MAPPINGS = {
 local DEFAULT_OPTIONS = {
 	footer = false,
 	stage_files = false,
+	body_textwidth = 72,
 	hints = {
 		controls = true,
 		titles = true,
@@ -62,6 +64,7 @@ local DEFAULT_OPTIONS = {
 ---@class CommitPadOptions
 ---@field footer? boolean Show the footer buffer (default: false)
 ---@field stage_files? boolean Show staged files sidebar (default: false)
+---@field body_textwidth? integer|false Max line width for auto-wrapping body text; 0 or false disables (default: 72)
 ---@field hints? CommitPadHintsOptions Hint display options (default: { controls = true, titles = true, diff_counts = true })
 ---@field mappings? CommitPadMappingsOptions CommitPad-local mappings
 ---@field command? string Command name (default: "CommitPad")
@@ -90,6 +93,31 @@ local mapping_conflict_groups = {
 	{ "commit", "commit_and_push", "clear_or_reset", "jump_to_status" },
 	{ "commit", "commit_and_push", "clear_or_reset", "jump_to_input", "stage_toggle" },
 }
+
+---@param opts CommitPadOptions
+--- Validate body_textwidth override and coerce invalid values back to default.
+local function normalize_body_textwidth(opts)
+	local value = opts.body_textwidth
+	if value == nil then
+		return
+	end
+
+	if value == false then
+		opts.body_textwidth = 0
+		return
+	end
+
+	if type(value) ~= "number" or value < 0 or math.floor(value) ~= value then
+		vim.notify(
+			string.format(
+				"commitpad.nvim: `body_textwidth` must be a non-negative integer or false; using default `%d`.",
+				DEFAULT_OPTIONS.body_textwidth
+			),
+			vim.log.levels.ERROR
+		)
+		opts.body_textwidth = DEFAULT_OPTIONS.body_textwidth
+	end
+end
 
 ---@param opts CommitPadOptions
 --- Validate hints overrides and coerce invalid values back to defaults.
@@ -250,6 +278,7 @@ end
 ---@param opts? CommitPadOptions
 function M.setup(opts)
 	local normalized_opts = vim.deepcopy(opts or {})
+	normalize_body_textwidth(normalized_opts)
 	normalize_hints(normalized_opts)
 	normalize_mappings(normalized_opts)
 	---@type CommitPadResolvedOptions
